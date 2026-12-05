@@ -80,7 +80,9 @@ impl Solution {
         p: Arc<Pool>,
     ) -> Vec<TaskRecord> {
         let mut v = Vec::new();
-        while let Ok(x) = rx.lock().unwrap().recv() {
+        loop {
+            let msg = { rx.lock().unwrap().recv() };
+            let Ok(x) = msg else { break };
             let t = x.task;
             let a = p.start_task(w, &t);
             t.run();
