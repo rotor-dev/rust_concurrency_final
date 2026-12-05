@@ -23,9 +23,16 @@ impl Policy for Solution {
         if self.q.is_empty() {
             return None;
         }
-        if f.fits(&self.q[0]) {
-            return self.q.pop_front();
+        // if f.fits(&self.q[0]) {
+        //     return self.q.pop_front();
+        // }
+
+        for (i, job) in self.q.iter().enumerate() {
+            if f.fits(job) {
+                return self.q.remove(i);
+            }
         }
+
         None // front job doesnt fit so everybody waits. NO CUTTING
     }
 
