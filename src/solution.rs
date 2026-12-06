@@ -4,36 +4,87 @@ use std::time::Duration;
 
 use crate::client::policy::{Capacity, Policy, WaitingTask};
 use crate::client::recording::{Counters, TaskRecord};
-use crate::client::workload::{NUM_WORKERS, Task};
+use crate::client::workload::{CPU_BUDGET, NUM_WORKERS, Task};
 use crate::engine::Pool;
 
-// my job manager!! first come first served, like the line at the store.
-// whoever came first goes first and nobody cuts. thats the fairest so its the best
+// Backfilling dispatch policy.
+// The oldest waiting job (the head) always has first claim. When it does not fit,
+// a later job may jump ahead only if, by the expected finish times of the running
+// jobs, it does not delay the moment the head can start. That keeps the free
+// budget busy (like first-fit) without starving expensive Cpu jobs.
 #[derive(Default)]
 pub(crate) struct Solution {
     q: VecDeque<WaitingTask>,
+    // (expected finish time, cost) of each job this policy has dispatched and
+    // that is probably still running. These are estimates: jobs can run long.
+    running: Vec<(Duration, u32)>,
+}
+
+impl Solution {
+    // Drop records of jobs that have already finished. The manager's `free`
+    // tells how much is really reserved; when we track more than that, the
+    // jobs expected to finish first are the ones most likely already done.
+    fn forget_finished(&mut self, f: Capacity) {
+        let reserved_slots = NUM_WORKERS - f.slots;
+        let reserved_budget = CPU_BUDGET - f.budget;
+        self.running.sort_by_key(|&(finish, _)| finish);
+        let mut budget: u32 = self.running.iter().map(|&(_, cost)| cost).sum();
+        let mut drop = 0;
+        while self.running.len() - drop > reserved_slots
+            || budget > reserved_budget && drop < self.running.len()
+        {
+            budget -= self.running[drop].1;
+            drop += 1;
+        }
+        self.running.drain(..drop);
+    }
+
+    // Estimated time when the head can start, and the slots and budget that
+    // will be left over at that moment after the head takes its share.
+    fn head_reservation(&self, f: Capacity, now: Duration, head_cost: u32) -> (Duration, usize, u32) {
+        let (mut slots, mut budget) = (f.slots, f.budget);
+        let mut start = now;
+        for &(finish, cost) in &self.running {
+            if slots >= 1 && budget >= head_cost {
+                break;
+            }
+            slots += 1;
+            budget += cost;
+            start = finish.max(now);
+        }
+        (start, slots.saturating_sub(1), budget.saturating_sub(head_cost))
+    }
+
+    fn take(&mut self, i: usize, now: Duration) -> Option<WaitingTask> {
+        let job = self.q.remove(i)?;
+        let finish = now + Duration::from_millis(job.task.duration_ms);
+        self.running.push((finish, job.task.cpu_cost));
+        Some(job)
+    }
 }
 
 impl Policy for Solution {
     fn push(&mut self, j: WaitingTask) {
-        self.q.push_back(j); // new jobs go to the back of the line
+        self.q.push_back(j); // arrivals join the back of the line
     }
 
-    fn pop(&mut self, f: Capacity, _t: Duration) -> Option<WaitingTask> {
-        if self.q.is_empty() {
-            return None;
+    fn pop(&mut self, f: Capacity, now: Duration) -> Option<WaitingTask> {
+        let head_cost = self.q.front()?.task.cpu_cost;
+        self.forget_finished(f);
+        if f.fits(&self.q[0]) {
+            return self.take(0, now);
         }
-        // if f.fits(&self.q[0]) {
-        //     return self.q.pop_front();
-        // }
-
-        for (i, job) in self.q.iter().enumerate() {
-            if f.fits(job) {
-                return self.q.remove(i);
-            }
-        }
-
-        None // front job doesnt fit so everybody waits. NO CUTTING
+        // The head must wait. Let a later job go first only if it fits now and
+        // either finishes before the head's reserved start, or uses only what
+        // is left over at that start, so the head is never pushed back.
+        let (head_start, spare_slots, spare_budget) = self.head_reservation(f, now, head_cost);
+        let i = (1..self.q.len()).find(|&i| {
+            let job = &self.q[i];
+            let ends_in_time = now + Duration::from_millis(job.task.duration_ms) <= head_start;
+            let uses_spare = spare_slots >= 1 && job.task.cpu_cost <= spare_budget;
+            f.fits(job) && (ends_in_time || uses_spare)
+        })?;
+        self.take(i, now)
     }
 
     fn len(&self) -> usize {
